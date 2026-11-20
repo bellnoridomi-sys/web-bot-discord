@@ -1,0 +1,20 @@
+diff --git a/package.json b/package.json
+index 53b24d1..eedc617 100644
+--- a/package.json
++++ b/package.json
+@@ -5,7 +5,7 @@
+   "type": "module",
+   "description": "Aki Dev — monochrome Discord bot + 3D control dashboard",
+   "engines": {
+-    "node": ">=22.12.0"
++    "node": ">=22.12.0 <23.0.0"
+   },
+   "scripts": {
+     "start": "node server.js",
+diff --git a/.node-version b/.node-version
+new file mode 100644
+index 0000000..85e5027
+--- /dev/null
++++ b/.node-version
+@@ -0,0 +1 @@
++22.22.0
