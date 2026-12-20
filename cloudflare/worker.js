@@ -80,6 +80,15 @@ export default {
   async fetch(request, env, ctx) {
     const url = new URL(request.url);
 
+    if (url.pathname === "/api/cloudflare/db/health" && request.method === "GET") {
+      try {
+        const row = await env.DB.prepare("SELECT COUNT(*) AS profiles FROM community_profiles").first();
+        return Response.json({ ok: true, database: "aki-discord-db", communityProfiles: Number(row && row.profiles || 0) });
+      } catch (error) {
+        return Response.json({ ok: false, database: "aki-discord-db", error: toErrorText(error) }, { status: 503 });
+      }
+    }
+
     if (url.pathname === "/api/cloudflare/bot/status" && request.method === "GET") {
       return botStub(env).fetch("https://bot/ensure");
     }
@@ -443,8 +452,177 @@ export class DiscordGateway extends DurableObject {
     return fetch(DISCORD_API + path, { ...init, headers });
   }
 
+  async getCommunityProfile(guildId, userId) {
+    await this.env.DB.prepare("INSERT OR IGNORE INTO community_profiles(guild_id,user_id) VALUES(?,?)").bind(String(guildId), String(userId)).run();
+    return await this.env.DB.prepare("SELECT guild_id,user_id,xp,level,coins,last_daily,last_work,daily_streak,last_xp_at FROM community_profiles WHERE guild_id=? AND user_id=?").bind(String(guildId), String(userId)).first();
+  }
+  async claimCommunityCoins(guildId, userId, type) {
+    const now = Date.now(), isDaily = type === "daily", cooldown = isDaily ? 86400000 : 3600000;
+    const profile = await this.getCommunityProfile(guildId, userId);
+    const last = Number(profile[isDaily ? "last_daily" : "last_work"]) || 0;
+    if (now - last < cooldown) return { ok: false, coins: Number(profile.coins) || 0, streak: Number(profile.daily_streak) || 0, nextAt: last + cooldown };
+    if (isDaily) {
+      const dayDiff = last > 0 ? Math.floor(now / 86400000) - Math.floor(last / 86400000) : 0;
+      const streak = last <= 0 ? 1 : dayDiff === 1 ? (Number(profile.daily_streak) || 0) + 1 : 1;
+      const reward = 100 + Math.min(Math.max(0, streak - 1), 6) * 25;
+      const updated = await this.env.DB.prepare("UPDATE community_profiles SET coins=coins+?,last_daily=?,daily_streak=?,updated_at=CURRENT_TIMESTAMP WHERE guild_id=? AND user_id=? AND last_daily<=? RETURNING coins,daily_streak").bind(reward, now, streak, String(guildId), String(userId), now - cooldown).first();
+      if (updated) return { ok: true, reward, streak: Number(updated.daily_streak), coins: Number(updated.coins), nextAt: now + cooldown };
+    } else {
+      const reward = 15 + Math.floor(Math.random() * 46);
+      const updated = await this.env.DB.prepare("UPDATE community_profiles SET coins=coins+?,last_work=?,updated_at=CURRENT_TIMESTAMP WHERE guild_id=? AND user_id=? AND last_work<=? RETURNING coins").bind(reward, now, String(guildId), String(userId), now - cooldown).first();
+      if (updated) return { ok: true, reward, coins: Number(updated.coins), nextAt: now + cooldown };
+    }
+    const latest = await this.getCommunityProfile(guildId, userId);
+    const lastNow = Number(latest[isDaily ? "last_daily" : "last_work"]) || 0;
+    return { ok: false, coins: Number(latest.coins) || 0, streak: Number(latest.daily_streak) || 0, nextAt: lastNow + cooldown };
+  }
+  async getCommunityLeaderboard(guildId, kind = "levels") {
+    const column = kind === "coins" ? "coins" : "xp";
+    const result = await this.env.DB.prepare("SELECT user_id,xp,level,coins FROM community_profiles WHERE guild_id=? ORDER BY " + column + " DESC,user_id ASC LIMIT 10").bind(String(guildId)).all();
+    return result.results || [];
+  }
+  async awardMessageXp(message) {
+    if (!message || !message.guild_id || !message.author || message.author.bot || message.webhook_id) return null;
+    const guildId = String(message.guild_id), userId = String(message.author.id);
+    const settings = await this.env.DB.prepare("SELECT enabled,ignored_channel_ids,ignored_role_ids,role_multipliers,level_rewards FROM guild_xp_settings WHERE guild_id=?").bind(guildId).first();
+    const parseJson = (value, fallback) => {
+      if (value && typeof value === "object") return value;
+      try { return value ? JSON.parse(value) : fallback; } catch { return fallback; }
+    };
+    const ignoredChannels = parseJson(settings && settings.ignored_channel_ids, []);
+    const ignoredRoles = parseJson(settings && settings.ignored_role_ids, []);
+    const multipliers = parseJson(settings && settings.role_multipliers, {});
+    const rewards = parseJson(settings && settings.level_rewards, {});
+    const roleIds = Array.isArray(message.member && message.member.roles) ? message.member.roles.map(String) : [];
+    if (settings && Number(settings.enabled) === 0) return null;
+    if (Array.isArray(ignoredChannels) && ignoredChannels.includes(String(message.channel_id))) return null;
+    if (Array.isArray(ignoredRoles) && roleIds.some(id => ignoredRoles.includes(id))) return null;
+    const before = await this.getCommunityProfile(guildId, userId), now = Date.now();
+    if (now - (Number(before.last_xp_at) || 0) < 60000) return null;
+    const base = 8 + Math.floor(Math.random() * 7);
+    const factors = roleIds.map(id => Number(multipliers && multipliers[id])).filter(value => Number.isFinite(value) && value >= 0.5 && value <= 3);
+    const gain = Math.max(1, Math.min(100, Math.round(base * (factors.length ? Math.max(...factors) : 1))));
+    const updated = await this.env.DB.prepare(
+      "INSERT INTO community_profiles(guild_id,user_id,xp,level,last_xp_at) VALUES(?,?,?,CAST(? / 100 AS INTEGER),?) " +
+      "ON CONFLICT(guild_id,user_id) DO UPDATE SET xp=community_profiles.xp+excluded.xp,level=CAST((community_profiles.xp+excluded.xp)/100 AS INTEGER),last_xp_at=excluded.last_xp_at,updated_at=CURRENT_TIMESTAMP " +
+      "WHERE community_profiles.last_xp_at<=? RETURNING xp,level"
+    ).bind(guildId, userId, gain, gain, now, now - 60000).first();
+    if (!updated) return null;
+    const oldLevel = Number(before.level) || 0, newLevel = Number(updated.level) || 0;
+    if (newLevel > oldLevel) {
+      for (let level = oldLevel + 1; level <= newLevel; level++) {
+        const roleId = rewards && rewards[String(level)];
+        if (roleId && /^\d{17,20}$/.test(String(roleId))) await this.discordRequest("/guilds/" + guildId + "/members/" + userId + "/roles/" + roleId, { method: "PUT" }).catch(() => null);
+      }
+      await this.discordRequest("/channels/" + message.channel_id + "/messages", {
+        method: "POST",
+        body: JSON.stringify({ content: "🎉 <@" + userId + "> đã lên **Level " + newLevel + "**!", allowed_mentions: { parse: [], users: [userId] } })
+      }).catch(() => null);
+    }
+    return { gain, xp: Number(updated.xp), level: newLevel };
+  }
+  async saveXpSettings(guildId, options) {
+    const raw = name => {
+      const item = options.find(entry => entry.name === name);
+      return item && item.value !== undefined ? item.value : "";
+    };
+    const parseIds = value => String(value || "").split(/[,;\s]+/).filter(Boolean).map(part => part.replace(/\D/g, "")).filter(Boolean);
+    const ignoredChannels = parseIds(raw("ignored_channels")), ignoredRoles = parseIds(raw("ignored_roles"));
+    if ([...ignoredChannels, ...ignoredRoles].some(id => !/^\d{17,20}$/.test(id))) throw new Error("Có Discord ID không hợp lệ trong cấu hình XP.");
+    if (ignoredChannels.length > 50 || ignoredRoles.length > 50) throw new Error("Mỗi danh sách chỉ được có tối đa 50 ID.");
+    const roleMultipliers = {};
+    for (const part of String(raw("role_multipliers") || "").split(/[,;\n]+/).filter(Boolean)) {
+      const match = part.trim().match(/^(\d{17,20})\s*[=:]\s*(\d+(?:\.\d+)?)$/);
+      if (!match) throw new Error("Hệ số role dùng dạng ROLE_ID=1.5.");
+      const factor = Number(match[2]);
+      if (!Number.isFinite(factor) || factor < 0.5 || factor > 3) throw new Error("Hệ số XP phải từ 0.5 đến 3.");
+      roleMultipliers[match[1]] = factor;
+    }
+    const levelRewards = {};
+    for (const part of String(raw("level_rewards") || "").split(/[,;\n]+/).filter(Boolean)) {
+      const match = part.trim().match(/^(\d{1,4})\s*[=:]\s*(\d{17,20})$/);
+      if (!match || Number(match[1]) < 1 || Number(match[1]) > 1000) throw new Error("Role thưởng dùng dạng LEVEL=ROLE_ID.");
+      levelRewards[String(Number(match[1]))] = match[2];
+    }
+    const enabledItem = options.find(entry => entry.name === "enabled");
+    const enabled = enabledItem ? Boolean(enabledItem.value) : true;
+    await this.env.DB.prepare(
+      "INSERT INTO guild_xp_settings(guild_id,enabled,ignored_channel_ids,ignored_role_ids,role_multipliers,level_rewards,updated_at) VALUES(?,?,?,?,?,?,CURRENT_TIMESTAMP) " +
+      "ON CONFLICT(guild_id) DO UPDATE SET enabled=excluded.enabled,ignored_channel_ids=excluded.ignored_channel_ids,ignored_role_ids=excluded.ignored_role_ids,role_multipliers=excluded.role_multipliers,level_rewards=excluded.level_rewards,updated_at=CURRENT_TIMESTAMP"
+    ).bind(guildId, enabled ? 1 : 0, JSON.stringify(ignoredChannels), JSON.stringify(ignoredRoles), JSON.stringify(roleMultipliers), JSON.stringify(levelRewards)).run();
+    return { enabled, ignoredChannels: ignoredChannels.length, ignoredRoles: ignoredRoles.length, roleMultipliers: Object.keys(roleMultipliers).length, levelRewards: Object.keys(levelRewards).length };
+  }
+
+  parseReminderDuration(value) {
+    const match = String(value || "").trim().match(/^(\d{1,6})\s*(s|m|h|d)$/i);
+    if (!match) throw new Error("Thời lượng dùng dạng 30m, 2h hoặc 1d.");
+    const amount = Number(match[1]);
+    const unit = match[2].toLowerCase();
+    const seconds = amount * (unit === "s" ? 1 : unit === "m" ? 60 : unit === "h" ? 3600 : 86400);
+    if (!Number.isFinite(seconds) || seconds < 5 || seconds > 604800) throw new Error("Lời nhắc phải từ 5 giây đến 7 ngày.");
+    return seconds;
+  }
+
+  async scheduleD1Reminder(guildId, userId, channelId, text, executeAt) {
+    const safeText = String(text || "").trim().slice(0, 1000);
+    if (!safeText) throw new Error("Bạn cần nhập nội dung lời nhắc.");
+    for (let attempt = 0; attempt < 3; attempt++) {
+      const rows = await this.env.DB.prepare("SELECT slot FROM reminders WHERE guild_id=? AND user_id=? AND done=0").bind(String(guildId), String(userId)).all();
+      const occupied = new Set((rows.results || []).map(row => Number(row.slot)));
+      if (occupied.size >= 10) throw new Error("Bạn chỉ được có tối đa 10 lời nhắc đang chờ trong server này.");
+      let slot = 0;
+      while (occupied.has(slot) && slot < 10) slot++;
+      try {
+        const inserted = await this.env.DB.prepare(
+          "INSERT INTO reminders(guild_id,user_id,channel_id,text,execute_at,done,slot) VALUES(?,?,?,?,?,0,?) RETURNING id"
+        ).bind(String(guildId), String(userId), String(channelId), safeText, Number(executeAt), slot).first();
+        if (inserted) return Number(inserted.id);
+      } catch (error) {
+        if (attempt === 2) throw error;
+      }
+    }
+    throw new Error("Không thể tạo lời nhắc lúc này. Hãy thử lại.");
+  }
+
+  async listD1Reminders(guildId, userId) {
+    const result = await this.env.DB.prepare(
+      "SELECT id,text,channel_id,execute_at FROM reminders WHERE guild_id=? AND user_id=? AND done=0 ORDER BY execute_at LIMIT 10"
+    ).bind(String(guildId), String(userId)).all();
+    return result.results || [];
+  }
+
+  async cancelD1Reminder(guildId, userId, reminderId) {
+    const removed = await this.env.DB.prepare(
+      "UPDATE reminders SET done=1 WHERE guild_id=? AND user_id=? AND id=? AND done=0 RETURNING id"
+    ).bind(String(guildId), String(userId), Number(reminderId)).first();
+    return Boolean(removed);
+  }
+
+  async processDueReminders() {
+    const now = Date.now();
+    const due = await this.env.DB.prepare(
+      "SELECT id FROM reminders WHERE done=0 AND execute_at<=? ORDER BY execute_at LIMIT 20"
+    ).bind(now).all();
+    for (const candidate of due.results || []) {
+      const item = await this.env.DB.prepare(
+        "UPDATE reminders SET done=1 WHERE id=? AND done=0 AND execute_at<=? RETURNING id,guild_id,user_id,channel_id,text"
+      ).bind(Number(candidate.id), now).first();
+      if (!item) continue;
+      await this.discordRequest("/channels/" + item.channel_id + "/messages", {
+        method: "POST",
+        body: JSON.stringify({
+          content: "<@" + item.user_id + "> ⏰ **Nhắc bạn:** " + String(item.text || "").slice(0, 1000),
+          allowed_mentions: { parse: [], users: [String(item.user_id)] }
+        })
+      }).catch(() => null);
+    }
+  }
+
   async handleMessage(message) {
     if (!message || !message.guild_id || !message.channel_id || !message.author || message.author.bot) return;
+    try { await this.awardMessageXp(message); } catch (error) {
+      await this.saveStatus({ lastDataErrorCode: "XP_AWARD_FAILED", lastDataErrorMessage: toErrorText(error) });
+    }
     const text = String(message.content || "").trim();
     if (!text.startsWith("!")) return;
 
@@ -465,9 +643,45 @@ export class DiscordGateway extends DurableObject {
         "!8ball <câu hỏi> · Quả cầu tiên tri",
         "!roll [số mặt] · Tung xúc xắc",
         "!coinflip · Tung đồng xu",
+        "!rank / !balance · XP và xu",
+        "!daily / !work / !leaderboard [coins]",
+        "!remind 30m <nội dung> / !reminders / !reminder-cancel ID",
+        "/xp-setup · Cấu hình XP và role thưởng",
         "",
         "Các tính năng quản trị và dữ liệu đang được chuyển tiếp."
       ].join("\n");
+    } else if (name === "rank" || name === "balance") {
+      const target = args[0] && /^\d{17,20}$/.test(args[0]) ? args[0] : message.author.id;
+      const profile = await this.getCommunityProfile(message.guild_id, target);
+      if (name === "rank") {
+        const xp = Number(profile.xp) || 0, level = Math.floor(xp / 100), progress = xp % 100;
+        content = "🏆 <@" + target + "> · **Level " + level + "**\n" + xp.toLocaleString("en-US") + " XP · " + progress + "/100 XP tới level tiếp theo.";
+      } else content = "🪙 <@" + target + "> hiện có **" + (Number(profile.coins) || 0).toLocaleString("en-US") + " xu**.";
+    } else if (name === "daily" || name === "work") {
+      const result = await this.claimCommunityCoins(message.guild_id, message.author.id, name);
+      content = result.ok
+        ? (name === "daily" ? "🌞 Bạn nhận **+" + result.reward + " xu** · Streak **" + result.streak + " ngày**." : "🛠️ Bạn nhận **+" + result.reward + " xu** từ công việc.") + " Số dư: **" + result.coins.toLocaleString("en-US") + " xu**."
+        : "⏳ Bạn đã dùng lệnh này rồi. Có thể nhận lại <t:" + Math.ceil(result.nextAt / 1000) + ":R>.";
+    } else if (name === "leaderboard") {
+      const kind = args[0] === "coins" ? "coins" : "levels";
+      const rows = await this.getCommunityLeaderboard(message.guild_id, kind);
+      content = rows.length ? rows.map((row, index) => kind === "coins"
+        ? "**#" + (index + 1) + "** <@" + row.user_id + "> · " + Number(row.coins).toLocaleString("en-US") + " xu"
+        : "**#" + (index + 1) + "** <@" + row.user_id + "> · Level " + row.level + " (" + Number(row.xp).toLocaleString("en-US") + " XP)"
+      ).join("\n") : "Chưa có dữ liệu xếp hạng. Hãy trò chuyện hoặc dùng !daily để bắt đầu.";
+    } else if (name === "remind") {
+      const duration = args[0], reminderText = args.slice(1).join(" ");
+      const seconds = this.parseReminderDuration(duration);
+      const reminderId = await this.scheduleD1Reminder(message.guild_id, message.author.id, message.channel_id, reminderText, Date.now() + seconds * 1000);
+      content = "⏰ Đã đặt lời nhắc **#" + reminderId + "** · sẽ nhắc bạn <t:" + Math.ceil((Date.now() + seconds * 1000) / 1000) + ":R>.";
+    } else if (name === "reminders") {
+      const rows = await this.listD1Reminders(message.guild_id, message.author.id);
+      content = rows.length ? rows.map(row => "**#" + row.id + "** · <t:" + Math.ceil(Number(row.execute_at) / 1000) + ":R> · " + String(row.text).slice(0, 180)).join("\n") : "Bạn không có lời nhắc nào đang chờ.";
+    } else if (name === "reminder-cancel") {
+      const reminderId = Number(args[0]);
+      if (!Number.isInteger(reminderId) || reminderId < 1) throw new Error("Dùng: !reminder-cancel <ID>.");
+      const cancelled = await this.cancelD1Reminder(message.guild_id, message.author.id, reminderId);
+      content = cancelled ? "✅ Đã huỷ lời nhắc #" + reminderId + "." : "Không tìm thấy lời nhắc đang chờ có ID này.";
     } else if (name === "8ball") {
       const answers = ["Có vẻ là có.", "Khả năng cao là có.", "Mình nghĩ vậy.", "Chưa thể kết luận.", "Hãy thử lại sau nhé.", "Có lẽ là không.", "Khả năng thấp.", "Chắc chắn là không."];
       content = args.length ? "🎱 " + answers[Math.floor(Math.random() * answers.length)] : "Dùng: !8ball <câu hỏi>";
@@ -557,6 +771,56 @@ export class DiscordGateway extends DurableObject {
         responseData.content = "🎲 Kết quả: **" + (Math.floor(Math.random() * sides) + 1) + "** (1–" + sides + ")";
       } else if (commandName === "coinflip") {
         responseData.content = "🪙 Kết quả: **" + (Math.random() < 0.5 ? "Ngửa" : "Sấp") + "**";
+      } else if (commandName === "rank" || commandName === "balance") {
+        const userOption = option("user");
+        const targetId = userOption && userOption.value ? String(userOption.value) : actor && actor.id ? actor.id : "";
+        if (!/^\d{17,20}$/.test(targetId)) throw new Error("Không xác định được thành viên.");
+        const profile = await this.getCommunityProfile(interaction.guild_id, targetId);
+        if (commandName === "rank") {
+          const xp = Number(profile.xp) || 0, level = Math.floor(xp / 100), progress = xp % 100;
+          responseData.content = "🏆 <@" + targetId + "> · **Level " + level + "**\n" + xp.toLocaleString("en-US") + " XP · " + progress + "/100 XP tới level tiếp theo.";
+        } else responseData.content = "🪙 <@" + targetId + "> hiện có **" + (Number(profile.coins) || 0).toLocaleString("en-US") + " xu**.";
+      } else if (commandName === "daily" || commandName === "work") {
+        if (!interaction.guild_id || !actor || !actor.id) throw new Error("Lệnh này chỉ dùng trong server.");
+        const result = await this.claimCommunityCoins(interaction.guild_id, actor.id, commandName);
+        responseData.content = result.ok
+          ? (commandName === "daily" ? "🌞 Bạn nhận **+" + result.reward + " xu** · Streak **" + result.streak + " ngày**." : "🛠️ Bạn nhận **+" + result.reward + " xu** từ công việc.") + " Số dư: **" + result.coins.toLocaleString("en-US") + " xu**."
+          : "⏳ Bạn đã dùng lệnh này rồi. Có thể nhận lại <t:" + Math.ceil(result.nextAt / 1000) + ":R>.";
+      } else if (commandName === "leaderboard") {
+        if (!interaction.guild_id) throw new Error("Lệnh này chỉ dùng trong server.");
+        const typeOption = option("type"), kind = typeOption && typeOption.value === "coins" ? "coins" : "levels";
+        const rows = await this.getCommunityLeaderboard(interaction.guild_id, kind);
+        responseData.content = rows.length ? rows.map((row, index) => kind === "coins"
+          ? "**#" + (index + 1) + "** <@" + row.user_id + "> · " + Number(row.coins).toLocaleString("en-US") + " xu"
+          : "**#" + (index + 1) + "** <@" + row.user_id + "> · Level " + row.level + " (" + Number(row.xp).toLocaleString("en-US") + " XP)"
+        ).join("\n") : "Chưa có dữ liệu xếp hạng. Hãy trò chuyện hoặc dùng /daily để bắt đầu.";
+      } else if (commandName === "xp-setup") {
+        if (!interaction.guild_id) throw new Error("Lệnh này chỉ dùng trong server.");
+        const saved = await this.saveXpSettings(interaction.guild_id, options);
+        responseData.content = "✅ Đã lưu cấu hình XP vào Cloudflare D1.\nXP: **" + (saved.enabled ? "Bật" : "Tắt") + "** · Kênh bỏ qua: " + saved.ignoredChannels + " · Role bỏ qua: " + saved.ignoredRoles + " · Hệ số: " + saved.roleMultipliers + " · Role thưởng: " + saved.levelRewards + ".";
+        ephemeral = true;
+      } else if (commandName === "remind") {
+        if (!interaction.guild_id || !actor || !actor.id || !interaction.channel_id) throw new Error("Lệnh này chỉ dùng trong server.");
+        const duration = option("duration") && option("duration").value ? String(option("duration").value) : "";
+        const reminderText = option("text") && option("text").value ? String(option("text").value) : "";
+        const seconds = this.parseReminderDuration(duration);
+        const executeAt = Date.now() + seconds * 1000;
+        const reminderId = await this.scheduleD1Reminder(interaction.guild_id, actor.id, interaction.channel_id, reminderText, executeAt);
+        responseData.content = "⏰ Đã đặt lời nhắc **#" + reminderId + "** · sẽ nhắc bạn <t:" + Math.ceil(executeAt / 1000) + ":R>.";
+        ephemeral = true;
+      } else if (commandName === "reminders") {
+        if (!interaction.guild_id || !actor || !actor.id) throw new Error("Lệnh này chỉ dùng trong server.");
+        const rows = await this.listD1Reminders(interaction.guild_id, actor.id);
+        responseData.content = rows.length ? rows.map(row => "**#" + row.id + "** · <t:" + Math.ceil(Number(row.execute_at) / 1000) + ":R> · " + String(row.text).slice(0, 180)).join("\n") : "Bạn không có lời nhắc nào đang chờ.";
+        ephemeral = true;
+      } else if (commandName === "reminder-cancel") {
+        if (!interaction.guild_id || !actor || !actor.id) throw new Error("Lệnh này chỉ dùng trong server.");
+        const idOption = option("reminder_id");
+        const reminderId = Number(idOption && idOption.value);
+        if (!Number.isInteger(reminderId) || reminderId < 1) throw new Error("ID lời nhắc không hợp lệ.");
+        const cancelled = await this.cancelD1Reminder(interaction.guild_id, actor.id, reminderId);
+        responseData.content = cancelled ? "✅ Đã huỷ lời nhắc #" + reminderId + "." : "Không tìm thấy lời nhắc đang chờ có ID này.";
+        ephemeral = true;
       } else if (commandName === "botinfo") {
         const status = await this.readStatus();
         responseData.content = "🤖 **Aki Dev**\nTên bot: **" + (status.username || "Aki") + "**\nTrạng thái: **" + status.state + "**\nServer: **" + (status.guildCount || 0) + "**\nNền tảng: **Cloudflare Workers**";
@@ -647,6 +911,9 @@ export class DiscordGateway extends DurableObject {
   async alarm() {
     const status = await this.readStatus();
     if (status.state === "token_invalid" || status.state === "intents_not_enabled") return;
+    await this.processDueReminders().catch(async (error) => {
+      await this.saveStatus({ lastDataErrorCode: "REMINDER_TICK_FAILED", lastDataErrorMessage: toErrorText(error) });
+    });
 
     if (this.gatewaySocket && this.gatewayWriter) {
       const interval = Number(await this.ctx.storage.get("heartbeatInterval")) || 41250;
